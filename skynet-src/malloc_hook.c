@@ -195,6 +195,14 @@ skynet_free(void *ptr) {
 	je_free(rawptr);
 }
 
+size_t
+skynet_malloc_usable_size(void *ptr) {
+	if (ptr == NULL) return 0;
+	uint32_t cookie_size = get_cookie_size(ptr);
+	char *rawptr = (char *)ptr - cookie_size;
+	return je_malloc_usable_size(rawptr) - cookie_size;
+}
+
 void *
 skynet_calloc(size_t nmemb, size_t size) {
 	uint32_t cookie_n = (PREFIX_SIZE+size-1)/size;
