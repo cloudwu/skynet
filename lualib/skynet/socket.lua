@@ -285,13 +285,16 @@ function socket.close(id)
 	if s == nil then
 		return
 	end
+	if s.closing then
+		-- another coroutine is closing this socket
+		return
+	end
 	driver.close(id)
 	if s.connected then
 		s.pause = false -- Do not resume this fd if it paused.
 		if s.co then
 			-- reading this socket on another coroutine, so don't shutdown (clear the buffer) immediately
 			-- wait reading coroutine read the buffer.
-			assert(not s.closing)
 			s.closing = coroutine.running()
 			skynet.wait(s.closing)
 		else
