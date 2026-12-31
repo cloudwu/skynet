@@ -31,6 +31,22 @@ struct ssl_ctx {
 // }
 
 
+// The OpenSSL error queue belongs to the thread, so all services on it share the queue.
+// SSL_get_error() looks there first: an error left behind breaks the next read of another connection.
+// Returns the reason of the first error (empty if there is none) and clears the queue.
+static const char*
+_pop_error(lua_State* L) {
+    unsigned long err = ERR_get_error();
+    ERR_clear_error();
+    if(err == 0) {
+        return "";
+    }
+    char buf[256];
+    ERR_error_string_n(err, buf, sizeof(buf));
+    return lua_pushfstring(L, " %s", buf);
+}
+
+
 static void
 _init_bio(lua_State* L, struct tls_context* tls_p, struct ssl_ctx* ctx_p) {
     tls_p->ssl = SSL_new(ctx_p->ctx);
@@ -182,19 +198,17 @@ _ltls_context_handshake(lua_State* L) {
             return 0;
         } else if (ret < 0) {
             int err = SSL_get_error(tls_p->ssl, ret);
-            ERR_clear_error();
             if(err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
                 int all_read = _bio_read(L, tls_p);
                 if(all_read>0) {
                     return 1;
                 }
             } else {
-                luaL_error(L, "SSL_do_handshake error:%d ret:%d", err, ret);
+                luaL_error(L, "SSL_do_handshake error:%d ret:%d%s", err, ret, _pop_error(L));
             }
         } else {
             int err = SSL_get_error(tls_p->ssl, ret);
-            ERR_clear_error();
-            luaL_error(L, "SSL_do_handshake error:%d ret:%d", err, ret);
+            luaL_error(L, "SSL_do_handshake error:%d ret:%d%s", err, ret, _pop_error(L));
         }
     }
     return 0;
@@ -221,12 +235,13 @@ _ltls_context_read(lua_State* L) {
         read = SSL_read(tls_p->ssl, outbuff, sizeof(outbuff));
         if(read < 0) {
             int err = SSL_get_error(tls_p->ssl, read);
-            ERR_clear_error();
             if(err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
                 break;
             }
-            luaL_error(L, "SSL_read error:%d", err);
+            luaL_error(L, "SSL_read error:%d%s", err, _pop_error(L));
         }else if(read == 0){
+            // closed by the peer; a fatal alert also ends here and leaves its error in the queue
+            ERR_clear_error();
             break;
         }
         else if(read <= sizeof(outbuff)) {
@@ -250,8 +265,7 @@ _ltls_context_write(lua_State* L) {
         int written = SSL_write(tls_p->ssl, unencrypted_data,  slen);
         if(written <= 0) {
             int err = SSL_get_error(tls_p->ssl, written);
-            ERR_clear_error();
-            luaL_error(L, "SSL_write error:%d", err);
+            luaL_error(L, "SSL_write error:%d%s", err, _pop_error(L));
         }else if(written <= slen) {
             unencrypted_data += written;
             slen -= written;
@@ -273,6 +287,7 @@ _lset_ext_host_name(lua_State* L) {
     size_t slen = 0;
     char* host = (char*)lua_tolstring(L, 2, &slen);
     int ret = SSL_set_tlsext_host_name(tls_p->ssl, host);
+    ERR_clear_error(); // the name may be too long
     lua_pushinteger(L, ret);
     return 1;
 }
@@ -302,16 +317,16 @@ _lctx_cert(lua_State* L) {
 
     int ret = SSL_CTX_use_certificate_chain_file(ctx_p->ctx, certfile);
     if(ret != 1) {
-        luaL_error(L, "SSL_CTX_use_certificate_chain_file error:%d", ret);
+        luaL_error(L, "SSL_CTX_use_certificate_chain_file error:%d%s", ret, _pop_error(L));
     }
 
     ret = SSL_CTX_use_PrivateKey_file(ctx_p->ctx, key, SSL_FILETYPE_PEM);
     if(ret != 1) {
-        luaL_error(L, "SSL_CTX_use_PrivateKey_file error:%d", ret);
+        luaL_error(L, "SSL_CTX_use_PrivateKey_file error:%d%s", ret, _pop_error(L));
     }
     ret = SSL_CTX_check_private_key(ctx_p->ctx);
     if(ret != 1) {
-        luaL_error(L, "SSL_CTX_check_private_key error:%d", ret);
+        luaL_error(L, "SSL_CTX_check_private_key error:%d%s", ret, _pop_error(L));
     }
     return 0;
 }
@@ -325,7 +340,7 @@ _lctx_ciphers(lua_State* L) {
     }
     int ret = SSL_CTX_set_tlsext_use_srtp(ctx_p->ctx, s);
     if(ret != 0) {
-        luaL_error(L, "SSL_CTX_set_tlsext_use_srtp error:%d", ret);
+        luaL_error(L, "SSL_CTX_set_tlsext_use_srtp error:%d%s", ret, _pop_error(L));
     }
     return 0;
 }
@@ -336,10 +351,7 @@ lnew_ctx(lua_State* L) {
     struct ssl_ctx* ctx_p = (struct ssl_ctx*)lua_newuserdatauv(L, sizeof(*ctx_p), 0);
     ctx_p->ctx = SSL_CTX_new(SSLv23_method());
     if(!ctx_p->ctx) {
-        unsigned int err = ERR_get_error();
-        char buf[256];
-        ERR_error_string_n(err, buf, sizeof(buf));
-        luaL_error(L, "SSL_CTX_new client failed. %s\n", buf);
+        luaL_error(L, "SSL_CTX_new client failed.%s\n", _pop_error(L));
     }
 
     if(luaL_newmetatable(L, "_TLS_SSLCTX_METATABLE_")) {
@@ -373,6 +385,7 @@ lnew_tls(lua_State* L) {
         if (!lua_isnoneornil(L, 3)) {
             const char* hostname = luaL_checkstring(L, 3);
             SSL_set_tlsext_host_name(tls_p->ssl, hostname);
+            ERR_clear_error(); // the name may be too long
         }
     }else if(strcmp(method, "server") == 0) {
         _init_server_context(L, tls_p, ctx_p);
