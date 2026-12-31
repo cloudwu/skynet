@@ -3,10 +3,20 @@ local c = require "ltls.c"
 
 local tlshelper = {}
 
+-- The caller never gets a usable connection if the handshake fails, so close it here.
+local function handshake(fd, tls_ctx, func, ...)
+    local ok, err = pcall(func, ...)
+    if not ok then
+        socket.close(fd)
+        tls_ctx:close()
+        error(err, 0)
+    end
+end
+
 function tlshelper.init_requestfunc(fd, tls_ctx)
     local readfunc = socket.readfunc(fd)
     local writefunc = socket.writefunc(fd)
-    return function (hostname)
+    local function request(hostname)
         if hostname then
             tls_ctx:set_ext_host_name(hostname)
         end
@@ -20,13 +30,16 @@ function tlshelper.init_requestfunc(fd, tls_ctx)
             end
         end
     end
+    return function (hostname)
+        handshake(fd, tls_ctx, request, hostname)
+    end
 end
 
 
 function tlshelper.init_responsefunc(fd, tls_ctx)
     local readfunc = socket.readfunc(fd)
     local writefunc = socket.writefunc(fd)
-    return function ()
+    local function response()
         while not tls_ctx:finished() do
             local ds1 = readfunc()
             local ds2 = tls_ctx:handshake(ds1)
@@ -36,6 +49,9 @@ function tlshelper.init_responsefunc(fd, tls_ctx)
         end
         local ds3 = tls_ctx:write()
         writefunc(ds3)
+    end
+    return function ()
+        handshake(fd, tls_ctx, response)
     end
 end
 
